@@ -2,9 +2,12 @@
 
 The per-user installer places program files under
 `%LOCALAPPDATA%\Programs\InterviewAssistant`. Installer upgrades replace only the
-installer-owned PyInstaller runtime inside that directory. A normal uninstall removes
-installer-owned program files only. Both upgrades and uninstalls preserve application data
-outside the install directory.
+installer-owned PyInstaller runtime inside that directory. Upgrades preserve the user profile.
+Setup and uninstall ask the user to quit running instances first. Uninstall removes program
+files and the application and installer caches. The user can also remove the default profile,
+hotkeys, window positions and stored API keys. Portable copies share these resources.
+Silent uninstalls keep settings unless `/PURGEDATA=1` is supplied. The installer smoke test
+uses `/KEEPDATA=1` to leave both caches and settings intact.
 
 ## Moving settings to another PC
 

@@ -18,7 +18,15 @@ uv sync --extra dev --extra cuda --frozen
 
 ## Аппаратная подготовка
 
-Из исходников выполните `uv run python main.py --prepare-stt`. Команда определяет адаптер, получает закреплённую модель и проверяет вычисление на целевом устройстве. Опция `--config` позволяет проверить отдельный профиль. Для изолированного кеша задайте абсолютный путь в `INTERVIEW_ASSISTANT_CACHE_DIR`; `--result` сохраняет отчёт JSON. Исходники и оба дистрибутива содержат только манифесты весов.
+Чтобы подготовить тот же профиль, который использует `scripts\start.ps1`, выполните из корня проекта следующую команду.
+
+```powershell
+.\.venv\Scripts\python.exe main.py --prepare-stt --config .\config.yaml
+```
+
+Команда получает файлы выбранной модели и проверяет распознавание на русской и английской записях. В 0.1.8 при неизменном оборудовании сначала проверяется ранее выбранный адаптер. Опция `--force-auto` запускает подбор заново. С `--if-needed` повторная проверка пропускается, если оборудование, модель, устройство, индекс GPU и точность совпадают с проверенным профилем.
+
+Для отдельного профиля укажите другой путь в `--config`. Для изолированного кеша задайте абсолютный путь в `INTERVIEW_ASSISTANT_CACHE_DIR`. Параметр `--result` задаёт путь к отчёту JSON. Исходники и оба дистрибутива содержат только манифесты весов.
 
 ## Запуск и тесты
 
@@ -61,8 +69,8 @@ uv sync --extra dev --extra cuda --frozen
   -DistPath dist/InterviewAssistant `
   -InventoryPath build/release-inventory.json `
   -CollectTocPath build/pyinstaller/interview_assistant/COLLECT-00.toc `
-  -OutputPath dist/online-installer-0.1.7 `
-  -Version 0.1.7
+  -OutputPath dist/online-installer-0.1.8 `
+  -Version 0.1.8
 ```
 
 `build_online_installer.ps1` проверяет исходный portable по описи и STT manifest, сопоставляет его файлы с закреплёнными wheel-архивами из `uv.lock`, получает и проверяет архивы, затем компилирует **один `Setup.exe`**. Код приложения и базовый Python включаются в него; публичные зависимости и модель загружаются во время установки. Не создавайте опись лишь ради обхода несовпадения неизвестных файлов.
@@ -70,12 +78,12 @@ uv sync --extra dev --extra cuda --frozen
 Кеш издателя по умолчанию — `build/online-installer-cache`; другой каталог задаётся через `-CachePath`. Это отдельный кеш от пользовательского `%LOCALAPPDATA%\InterviewAssistant\InstallerCache`. В каталоге результата также остаются manifest, журналы и `SHA256SUMS.txt` для проверки издателем. Для переносной поставки запустите из корня репозитория:
 
 ```powershell
-.\.venv\Scripts\python.exe scripts/build_portable_archives.py --dist dist/InterviewAssistant --payload dist/online-installer-0.1.7/payload/online_payload.json --output dist/release-assets --version 0.1.7
+.\.venv\Scripts\python.exe scripts/build_portable_archives.py --dist dist/InterviewAssistant --payload dist/online-installer-0.1.8/payload/online_payload.json --output dist/release-assets --version 0.1.8
 ```
 
-Публикуются только ZIP программы, Setup.exe и SHA256SUMS.txt. Упаковщик проверяет каждый файл и блокирует попадание весов моделей или отдельного NVIDIA runtime в ZIP.
+Для релиза нужны `Setup.exe`, `InterviewAssistant-0.1.8-win64-portable.zip` и `SHA256SUMS.txt`. В файле контрольных сумм установщика изначально указана только сумма `Setup.exe`. Перед публикацией добавьте SHA-256 готового ZIP. Упаковщик проверяет каждый файл и блокирует попадание весов моделей или отдельного NVIDIA runtime в ZIP.
 
-Устройство загрузок, ограничения кеша и публичные источники описаны в [ONLINE_INSTALLER_RU.md](ONLINE_INSTALLER_RU.md). Старый `build_installer.ps1` сохранён для прежнего офлайн-формата и не является основным способом подготовки релиза 0.1.4.
+Устройство загрузок, ограничения кеша и публичные источники описаны в [ONLINE_INSTALLER_RU.md](ONLINE_INSTALLER_RU.md). Старый `build_installer.ps1` сохранён для прежнего офлайн-формата.
 
 Для проверки install → diagnostics → uninstall существует `scripts/smoke_installer.ps1`. Он использует отдельный каталог внутри `build` и отказывается работать при наличии установленного приложения с тем же AppId. Для сетевого выпуска дополнительно проверьте загрузку с пустым кешем, повторный запуск с кешем и отказ при повреждённом файле. Наличие собранного `Setup.exe` само по себе не подтверждает эти проверки.
 
@@ -83,7 +91,7 @@ uv sync --extra dev --extra cuda --frozen
 
 ## Воспроизведение архивной офлайн-сборки локально
 
-Для исследования предыдущих версий можно собрать локальный эксперимент с закреплённой моделью. Этот режим требует отдельной описи для испытаний. Сетевой установщик и ZIP релиза 0.1.7 проверяют отсутствие весов.
+Для исследования предыдущих версий можно собрать локальный эксперимент с закреплённой моделью. Этот режим требует отдельной описи для испытаний. При сборке сетевого установщика и ZIP версии 0.1.8 проверяется отсутствие весов.
 
 ```powershell
 $ModelPath = Join-Path $PWD 'models\stt\large-v3-turbo'
