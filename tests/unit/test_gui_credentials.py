@@ -220,6 +220,8 @@ async def test_saving_model_provider_key_rebuilds_with_correct_fresh_credential(
             assert task is not None
             await asyncio.wait_for(task, timeout=2)
             assert received[-1] == (provider, token)
+            expected = "OpenRouter (cloud)" if provider == "openrouter" else "Local model"
+            assert app.ribbon.model_chip.text() == expected
         assert len(received) == 3
         assert store.get_openrouter_token() == "gui-router-key"
     finally:

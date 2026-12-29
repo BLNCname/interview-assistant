@@ -3,6 +3,9 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
+ModelType = Literal["llm", "embedding", "decision"]
+
+
 class LMStudioContract(BaseModel):
     """Strict contract that preserves additive LM Studio response metadata."""
 
@@ -68,7 +71,7 @@ class ModelLoadConfig(LMStudioContract):
     context_length: int
     eval_batch_size: int | None = None
     parallel: int | None = None
-    flash_attention: bool | None = None
+    flash_attention: bool | Literal["auto", "on", "off"] | None = None
     num_experts: int | None = None
     offload_kv_cache_to_gpu: bool | None = None
 
@@ -79,7 +82,7 @@ class LoadedModelInstance(LMStudioContract):
 
 
 class ModelDetails(LMStudioContract):
-    type: Literal["llm", "embedding"]
+    type: ModelType
     publisher: str
     key: str
     display_name: str
@@ -88,7 +91,7 @@ class ModelDetails(LMStudioContract):
     size_bytes: int
     params_string: str | None = None
     loaded_instances: list[LoadedModelInstance]
-    max_context_length: int
+    max_context_length: int | None
     format: Literal["gguf", "mlx"] | None = None
     capabilities: ModelCapabilities | None = None
     description: str | None = None
@@ -101,7 +104,7 @@ class NativeModelList(LMStudioContract):
 
 
 class LoadResult(LMStudioContract):
-    type: Literal["llm", "embedding"]
+    type: ModelType
     instance_id: str
     load_time_seconds: float
     status: Literal["loaded"]

@@ -60,11 +60,11 @@ def _application_icon_path() -> Path:
 
 async def _finalize(
     controller: ApplicationController,
-    initialization: asyncio.Task[None],
+    *tasks: asyncio.Task[None],
 ) -> None:
-    if not initialization.done():
-        initialization.cancel()
-    await asyncio.gather(initialization, return_exceptions=True)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
     await controller.shutdown()
 
 
@@ -161,6 +161,10 @@ def main(
         controller.initialize(),
         name="interview-initial-readiness",
     )
+    updates = loop.create_task(
+        controller.settings.update_button.watch_updates(),
+        name="interview-release-check",
+    )
 
     def initialization_done(task: asyncio.Task[None]) -> None:
         try:
@@ -176,11 +180,20 @@ def main(
         loop.run_forever()
     finally:
         try:
-            loop.run_until_complete(_finalize(controller, initialization))
+            loop.run_until_complete(_finalize(controller, initialization, updates))
         finally:
             loop.close()
     return 0
 
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        import ctypes
+
+        # Inno Setup checks existence only. Windows closes each process's handle on exit.
+        create_mutex = ctypes.WinDLL("kernel32", use_last_error=True).CreateMutexW
+        create_mutex.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+        create_mutex.restype = ctypes.c_void_p
+        if not create_mutex(None, False, "InterviewAssistantRunning"):
+            raise ctypes.WinError(ctypes.get_last_error())
     raise SystemExit(main())

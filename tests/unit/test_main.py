@@ -1,10 +1,49 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
+import runpy
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 import main as main_module
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Inno Setup app mutex")
+def test_only_windows_entrypoint_marks_gui_and_stt_processes_as_running(monkeypatch):
+    from interview_assistant.diagnostics import selftest
+    from interview_assistant.stt import automatic
+
+    kernel = SimpleNamespace(CreateMutexW=Mock(return_value=42))
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *args, **kwargs: kernel)
+    monkeypatch.setattr(automatic, "cli", lambda *_: 0)
+    runpy.run_path(main_module.__file__)
+    assert main_module.main(["main.py", "--prepare-stt"]) == 0
+    kernel.CreateMutexW.assert_not_called()
+
+    def check_running(*args, **kwargs):
+        kernel.CreateMutexW.assert_called_once_with(None, False, "InterviewAssistantRunning")
+        raise SystemExit(0)
+
+    monkeypatch.setattr(selftest, "run_fast_self_test", check_running)
+    monkeypatch.setattr(automatic, "cli", check_running)
+    for args in (["--config", "test.yaml"], ["--prepare-stt"], ["--stt-worker", "inference"]):
+        kernel.CreateMutexW.reset_mock()
+        monkeypatch.setattr(sys, "argv", ["main.py", *args])
+        with pytest.raises(SystemExit) as result:
+            runpy.run_path(main_module.__file__, run_name="__main__")
+        assert result.value.code == 0
+
+    kernel.CreateMutexW.return_value = None
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+    with pytest.raises(OSError) as error:
+        runpy.run_path(main_module.__file__, run_name="__main__")
+    assert error.value.winerror == 5
 
 
 class _QtApplication:
@@ -36,6 +75,14 @@ class _Controller:
     def __init__(self) -> None:
         self.initialized = 0
         self.shutdowns = 0
+        self.settings = SimpleNamespace(update_button=self)
+        self.updates_stopped = False
+
+    async def watch_updates(self) -> None:
+        try:
+            await asyncio.Future()
+        finally:
+            self.updates_stopped = True
 
     async def initialize(self) -> None:
         self.initialized += 1
@@ -165,6 +212,7 @@ def test_main_uses_one_qasync_loop_and_awaits_shutdown(
     assert result == 0
     assert controller.initialized == 1
     assert controller.shutdowns == 1
+    assert controller.updates_stopped
     assert len(loops) == 1
     assert loops[0].forever_count == 1
 

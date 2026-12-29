@@ -42,6 +42,7 @@ from interview_assistant.stt.download import GPU_ENCODERS, MODEL_LABELS, ModelUn
 from interview_assistant.ui.hotkey_recorder import HotkeyButton
 from interview_assistant.diagnostics.readiness import ReadinessReport
 from interview_assistant.ui.theme import apply_native_dark_title_bar, status_color
+from interview_assistant.ui.updates import UpdateButton
 from interview_assistant.utils.hotkeys import (
     DEFAULT_HOTKEY_BINDINGS,
     HotkeyAction,
@@ -220,9 +221,14 @@ class SettingsBinding:
                 "compute_type": stt_compute_type or self.config.audio.compute_type,
             }
         )
+        # A GPU index and precision are meaningful only for the chosen backend.
+        backend = ("device", "compute_type", "gpu_index")
+        backend_changed = any(getattr(audio, key) != getattr(self.config.audio, key) for key in backend)
         for field in ("system_device_id", "microphone_device_id", "language", "stt_model",
                       "device", "compute_type", "gpu_index"):
-            if getattr(audio, field) != getattr(self.config.audio, field) and field not in audio.saved_preferences:
+            changed = (backend_changed if field in backend
+                       else getattr(audio, field) != getattr(self.config.audio, field))
+            if changed and field not in audio.saved_preferences:
                 audio.saved_preferences.append(field)
         search = SearchConfig.model_validate(
             {**self.config.search.model_dump(), "mode": search_mode}
@@ -438,6 +444,8 @@ class SettingsWindow(QMainWindow):
         root.addLayout(content, 1)
 
         actions = QHBoxLayout()
+        self.update_button = UpdateButton(central)
+        actions.addWidget(self.update_button)
         actions.addStretch(1)
         self.save_button = QPushButton("Save", central)
         self.readiness_button = QPushButton("Run checks", central)
@@ -643,6 +651,7 @@ class SettingsWindow(QMainWindow):
         self.auto_gpu_button.clicked.connect(self._auto_gpu)
         self.auto_gpu_button.setEnabled(self._config_path is not None)
         self.download_status = QLabel(audio)
+        self.download_status.setTextFormat(Qt.TextFormat.PlainText)
         self.download_status.setWordWrap(True)
         self.download_button.clicked.connect(self._download_model)
         self.download_progress.connect(self.download_status.setText)
@@ -1026,8 +1035,9 @@ class SettingsWindow(QMainWindow):
         self.vision_model_combo.currentIndexChanged.connect(self._update_shared_instance_annotation)
         self.provider_combo.currentIndexChanged.connect(self._provider_changed)
         self.stt_device_combo.currentIndexChanged.connect(self._stt_device_changed)
-        for combo in (self.stt_model_combo, self.stt_device_combo):
+        for combo in (self.stt_model_combo, self.stt_device_combo, self.stt_compute_combo):
             combo.currentIndexChanged.connect(self.download_status.clear)
+        self.gpu_index_spin.valueChanged.connect(self.download_status.clear)
         for combo in (self.microphone_device_combo, self.system_device_combo):
             combo.currentIndexChanged.connect(self._exclude_selected_audio)
         self.gpu_index_spin.valueChanged.connect(self._invalidate_readiness)
@@ -1244,8 +1254,14 @@ class SettingsWindow(QMainWindow):
             )
 
     def _request_start(self) -> None:
-        if self._readiness_report is not None and self._readiness_report.can_start:
-            self.start_requested.emit()
+        report = self._readiness_report
+        if report is None or not report.can_start:
+            return
+        saved = self._binding.config.hotkeys.as_bindings()
+        if any(editor.binding.casefold() != saved[key] for key, editor in self.hotkey_edits.items()):
+            if not self.save() or self._readiness_report is not report:
+                return
+        self.start_requested.emit()
 
     def _restore_geometry(self) -> None:
         geometry = self._settings.value(self.GEOMETRY_KEY)

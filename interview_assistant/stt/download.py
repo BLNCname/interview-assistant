@@ -6,6 +6,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -97,6 +98,8 @@ def _fetch(client: httpx.Client, target: Path, file: ModelFile, resource: str,
            progress: Callable[[int], None], *, urls: tuple[str, ...] = ()) -> None:
     partial = target.with_suffix(target.suffix + ".part")
     sources = urls or tuple(endpoint + resource for endpoint in _endpoints())
+    reason = "The download stopped before the file was complete."
+    restart = False
     for attempt in range(3):
         offset = partial.stat().st_size if partial.exists() else 0
         if offset >= file.size:
@@ -107,18 +110,19 @@ def _fetch(client: httpx.Client, target: Path, file: ModelFile, resource: str,
             offset = 0
         url = sources[attempt % len(sources)]
         headers = {"Accept-Encoding": "identity"}
-        if offset:
+        if offset and not restart:
             headers["Range"] = f"bytes={offset}-"
+        else:
+            offset = 0
         try:
             # Fresh redirect on retry, including when a CDN signed URL has expired.
             params = {"download": "true", "retry": str(attempt)} if attempt else None
             with client.stream("GET", url, headers=headers, params=params) as response:
-                if response.status_code == 416:
-                    partial.unlink(missing_ok=True)
                 response.raise_for_status()
                 if response.status_code == 206:
                     span = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.headers.get("Content-Range", ""))
-                    if not span or int(span[1]) != offset or int(span[3]) != file.size:
+                    if (not span or int(span[1]) != offset or int(span[3]) != file.size
+                            or not offset <= int(span[2]) < file.size):
                         raise ValueError("Unexpected byte range")
                 elif response.status_code == 200:
                     offset = 0
@@ -136,11 +140,23 @@ def _fetch(client: httpx.Client, target: Path, file: ModelFile, resource: str,
                 return
             if offset >= file.size:
                 partial.unlink()
-        except (httpx.HTTPError, ValueError):
-            pass
+                reason = "The downloaded file did not match its SHA-256 checksum."
+            else:
+                reason = "The download stopped before the file was complete."
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            restart = bool(offset and status in {400, 403, 416})
+            reason = f"The download server returned HTTP {status}."
+        except ValueError:
+            restart = True
+            reason = "The server returned an invalid file or byte range."
+        except httpx.HTTPError as error:
+            restart = False
+            reason = "Download timed out." if isinstance(error, httpx.TimeoutException) else "Connection failed during download."
         if attempt < 2:
             time.sleep(0.5 * (attempt + 1))
-    raise ModelUnavailable("Model download failed verification or was interrupted. Retry in Settings > Audio to resume.")
+    source = "NVIDIA libraries" if urls else "Whisper model"
+    raise ModelUnavailable(f"{source}: {reason} Retry in Settings > Audio.")
 
 
 def prepare_snapshot(data: Snapshot, *, download: bool, progress: Callable[[int], None],
@@ -162,12 +178,15 @@ def prepare_snapshot(data: Snapshot, *, download: bool, progress: Callable[[int]
         acquired = lock.acquire(timeout=-1 if download else 0)
     except Timeout as error:
         raise ModelUnavailable("Model download is in progress. Run checks when it finishes.") from error
-    with acquired, httpx.Client(follow_redirects=True, timeout=30) as client:
+    with acquired, ExitStack() as stack:
+        client = None
         for file in data.files:
             path = root / file.path
             if not _valid(path, file):
                 if not download or os.getenv("HF_HUB_OFFLINE", "").upper() in {"1", "YES", "TRUE", "ON"}:
-                    raise ModelUnavailable("Model files are missing or damaged. Open Settings > Audio and select Download model.")
+                    raise ModelUnavailable("Model files are missing or damaged. Open Settings > Audio and select Prepare selected model.")
+                if client is None:
+                    client = stack.enter_context(httpx.Client(follow_redirects=True, timeout=30))
                 path.parent.mkdir(parents=True, exist_ok=True)
                 resource = f"/{data.repository}/resolve/{data.revision}/{file.path}"
                 _fetch(client, path, file, resource, lambda count: progress(done + count))
@@ -193,7 +212,7 @@ def prepare_model(model: str, device: str, *, download: bool,
                 location = download_model(model, local_files_only=not download)
             except (OSError, ValueError, httpx.HTTPError) as error:
                 raise ModelUnavailable(
-                    "Custom model unavailable. Check its path or ID and select Download model in Audio."
+                    "Custom model unavailable. Check its path or ID and select Prepare selected model in Audio."
                 ) from error
         # Without a tokenizer faster-whisper fetches one separately, even in cache-only mode.
         if not all((Path(location) / f).is_file() for f in ("config.json", "model.bin", "tokenizer.json")):

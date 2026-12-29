@@ -88,7 +88,6 @@ class _SourceState:
     chunks: list[NDArray[np.float32]] = field(default_factory=list)
     started_at: float | None = None
     last_voiced_end: float = 0.0
-    last_frame_end: float = 0.0
     voiced_seconds: float = 0.0
     last_partial_seconds: float = 0.0
     silence_seconds: float = 0.0
@@ -106,7 +105,6 @@ class _SourceState:
         self.chunks.clear()
         self.started_at = None
         self.last_voiced_end = 0.0
-        self.last_frame_end = 0.0
         self.voiced_seconds = 0.0
         self.last_partial_seconds = 0.0
         self.silence_seconds = 0.0
@@ -368,7 +366,7 @@ class StreamingSTTWorker:
             if (
                 state.started_at is not None
                 and last_activity is not None
-                and now - last_activity >= self._silence_duration_seconds
+                and now - last_activity + state.silence_seconds >= self._silence_duration_seconds
                 and self._queues[source].empty()
                 and not self._stop_requested.is_set()
             ):
@@ -387,8 +385,7 @@ class StreamingSTTWorker:
 
         if (
             state.started_at is not None
-            and frame.timestamp - state.last_frame_end
-            >= self._silence_duration_seconds
+            and frame.timestamp - state.last_voiced_end >= self._silence_duration_seconds
         ):
             self._finish_utterance(frame.source, state)
 
@@ -399,7 +396,6 @@ class StreamingSTTWorker:
 
         state.chunks.append(samples)
         state.total_samples += samples.size
-        state.last_frame_end = frame.timestamp + duration
         if is_speech:
             state.voiced_seconds += duration
             state.silence_seconds = 0.0
@@ -492,10 +488,9 @@ class StreamingSTTWorker:
             beam_size=3,
             condition_on_previous_text=False,
         )
-        raw_text = result.text.strip()
-        if not raw_text:
+        text = _merge_transcript(state.committed_partial, result.text.strip())
+        if not text:
             return
-        text = _merge_transcript(state.committed_partial, raw_text)
         language = self._language_for_result(
             state,
             result.language,
@@ -560,14 +555,18 @@ class StreamingSTTWorker:
         )
         if keep_from <= state.buffer_start_sample:
             return
-        if state.last_raw_partial:
-            state.committed_partial = _merge_transcript(
-                state.committed_partial,
-                state.last_raw_partial,
-            )
         _prune_audio_before(state, keep_from)
         if state.partial_window_start_sample < state.buffer_start_sample:
             state.partial_window_start_sample = state.buffer_start_sample
+            # Only commit a draft when pruning cuts into its own decode window.
+            if state.last_raw_partial:
+                state.committed_partial = _merge_transcript(
+                    state.committed_partial, state.last_raw_partial,
+                )
+                state.partial_window_start_sample = max(
+                    state.buffer_start_sample,
+                    state.last_partial_end_sample - self._partial_overlap_samples,
+                )
             state.stable_prefix.reset()
 
     def _finish_utterance(

@@ -21,6 +21,10 @@ from .download import ModelUnavailable, prepare_model, progress_messages
 from .profile import defer_setup, explicit_fields, load_profile, profile_path, save_json, setup_deferred
 
 
+class SpeechTestFailed(ModelUnavailable):
+    """Inference ran but the bundled recording was not recognized."""
+
+
 def executable_args(*args: str) -> list[str]:
     entry = [] if getattr(sys, "frozen", False) else [str(Path(__file__).resolve().parents[2] / "main.py")]
     return [sys.executable, *entry, *args]
@@ -70,7 +74,7 @@ def _verify_worker(kind: str, model: str, device: str, index: int, precision: st
         for lang in ("en", "ru"):
             try:
                 if not await probe(lang):
-                    raise ModelUnavailable("Local speech fixture failed")
+                    raise SpeechTestFailed(f"The {lang.upper()} test recording was not recognized.")
             except FixtureWordMismatch:
                 pass  # The lightweight model recognized the sentence, with word errors.
     asyncio.run(check())
@@ -92,7 +96,11 @@ def _run_worker(kind: str, model: str, adapter: Adapter, precision: str) -> None
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ModelUnavailable(f"{adapter.device} worker failed to start or timed out") from error
     if result.returncode:
-        raise ModelUnavailable(f"{adapter.device} {kind} failed on adapter {adapter.index}")
+        if result.returncode == 3:
+            raise ModelUnavailable("Insufficient memory for speech recognition. Close other apps or select a smaller model.")
+        if result.returncode == 4:
+            raise ModelUnavailable("The model failed the speech test. Try another model or device in Audio.")
+        raise ModelUnavailable(f"{adapter.device} {kind} failed on adapter {adapter.index}. Check the driver or try another device.")
 
 
 def prepare_backend(model: str, adapter: Adapter, precision: str, report: Callable[[str], None]) -> str:
@@ -102,12 +110,15 @@ def prepare_backend(model: str, adapter: Adapter, precision: str, report: Callab
         use_driver_cache()
         report("Checking and preparing NVIDIA runtime libraries")
         ensure_cuda_libraries(report)
+        compilation = "CUDA native compatibility mode"
         if adapter.capability >= 86:
             report("Compiling Whisper encoder kernels on the NVIDIA GPU")
-            _run_worker("cuda-encoder", model, adapter, precision)
-            compilation = "CUDA driver PTX JIT"
-        else:
-            compilation = "CUDA native compatibility mode"
+            try:
+                _run_worker("cuda-encoder", model, adapter, precision)
+                compilation = "CUDA driver PTX JIT"
+            except ModelUnavailable:
+                # Forced PTX compilation can fail even when the driver has native kernels.
+                report("CUDA precompilation failed. Trying normal CUDA inference.")
     else:
         compilation = {"openvino": "OpenVINO GPU model compilation",
                        "directml": "DirectML GPU graph compilation", "cpu": "CTranslate2 CPU"}[adapter.device]
@@ -122,13 +133,15 @@ def prepare_hardware(config_path: Path, report: Callable[[str], None], *, force_
     receipt.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(receipt) + ".lock"):
         current = load_profile(config_path)
-        if if_needed and current and current.get("adapters") == hardware_signature():
-            return current
         raw = (yaml.safe_load(config_path.read_text("utf-8")) or {}) if config_path.is_file() else {}
         config = AppConfig.load(config_path)
         fields = explicit_fields(raw)
         env = environment_values(resolve_environment_path(config_path))
-        model = model_name or (config.audio.stt_model if "stt_model" in fields or "STT_MODEL" in env else "base")
+        model = model_name or config.audio.stt_model
+        same_hardware = bool(current) and not force_auto and current.get("adapters") == hardware_signature()
+        if (if_needed and same_hardware and current["stt_model"] == model
+                and all(current[k] == getattr(config.audio, k) for k in ("device", "gpu_index", "compute_type"))):
+            return current
         manual = not force_auto and ("device" in fields or "STT_DEVICE" in env)
         candidates = detect_adapters()
         if manual:
@@ -140,14 +153,21 @@ def prepare_hardware(config_path: Path, report: Callable[[str], None], *, force_
                 raise ModelUnavailable("The manually selected GPU is unavailable. Choose automatic detection in Audio.")
         else:
             candidates = auto_order(candidates)
+            if same_hardware:
+                # Revalidate the working backend first when Setup runs during an upgrade.
+                selected = (config.audio.device, config.audio.gpu_index)
+                candidates.sort(key=lambda d: (d.device, d.index) != selected)
         report(f"Checking model files for Whisper {model}")
         # Failure to fetch the shared weights cannot be fixed by changing adapters.
         prepare_model(model, "cpu", download=True, progress=progress_messages("Whisper weights", report))
         failures = []
         for adapter in candidates:
-            precision = (config.audio.compute_type if not force_auto and (
-                manual or "compute_type" in fields or "STT_COMPUTE_TYPE" in env)
-                         else ("int8_float16" if adapter.device == "cuda" else "int8"))
+            use_config = manual or "compute_type" in fields or "STT_COMPUTE_TYPE" in env
+            if same_hardware and adapter.device == config.audio.device:
+                use_config = True
+            precision = ("int8_float16" if adapter.device == "cuda" else "int8")
+            if not force_auto and use_config:
+                precision = config.audio.compute_type
             if adapter.device != "cuda" and precision not in {"float32", "int8"}:
                 failures.append({"device": adapter.device, "index": adapter.index, "reason": "Incompatible decoder precision"})
                 continue
@@ -166,7 +186,8 @@ def prepare_hardware(config_path: Path, report: Callable[[str], None], *, force_
             config_path.with_suffix(".stt-deferred.json").unlink(missing_ok=True)
             report(f"Speech recognition ready on {adapter.name} ({adapter.device})")
             return result
-        raise ModelUnavailable("Speech recognition preparation failed. " + "; ".join(str(f["reason"]) for f in failures))
+        reasons = " ".join(dict.fromkeys(str(f["reason"]) for f in failures))
+        raise ModelUnavailable(f"Speech recognition preparation failed. {reasons}")
 
 
 def cli(args: list[str], default_config: Callable[[], Path]) -> int:
@@ -184,6 +205,9 @@ def cli(args: list[str], default_config: Callable[[], Path]) -> int:
     parser.add_argument("--force-auto", action="store_true")
     parser.add_argument("--if-needed", action="store_true")
     opt = parser.parse_args(args)
+    if sys.stdout is not None and hasattr(sys.stdout, "reconfigure") and not sys.stdout.isatty():
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
     def message(text: str) -> None:
         if sys.stdout is not None:
             print(text, flush=True)
@@ -202,9 +226,21 @@ def cli(args: list[str], default_config: Callable[[], Path]) -> int:
         result = prepare_hardware(opt.config or default_config(), message, force_auto=opt.force_auto,
                                   model_name=opt.model, if_needed=opt.if_needed)
     except Exception as error:
-        reason = str(error) if isinstance(error, ModelUnavailable) else type(error).__name__
+        if opt.stt_worker:
+            if isinstance(error, MemoryError) or any(
+                phrase in str(error).lower() for phrase in ("out of memory", "failed to allocate", "bad_alloc")
+            ):
+                return 3
+            if isinstance(error, SpeechTestFailed):
+                return 4
+        if isinstance(error, ModelUnavailable):
+            reason = str(error)
+        elif isinstance(error, OSError):
+            reason = "Cannot access local speech files. Check folder permissions and free space."
+        else:
+            reason = f"{type(error).__name__} during preparation. Check your settings in Audio."
         result = {"status": "failed", "reason": reason}
-        message(reason)
+        message(reason if reason.startswith("Speech recognition preparation failed.") else f"Preparation failed. {reason}")
     if opt.result:
         save_json(opt.result, result)
     return 0 if result["status"] == "ready" else 1

@@ -472,6 +472,7 @@ async def test_start_failure_closes_poisoned_components_and_rebuilds_for_retry(
     assert built[0].close_count == 1
     assert settings.isVisible()
     assert "start failed" in settings.notification_label.text().casefold()
+    assert app.ribbon.notification_label.text() == settings.notification_label.text()
     assert "sensitive" not in settings.notification_label.text().casefold()
     await controller.start_session()
     assert built[1].runtime.start_count == 1
@@ -790,6 +791,11 @@ async def test_active_rebuild_clears_session_ui_and_applies_saved_overlay_config
     app.events.state_changed.emit(ApplicationState.LISTENING.value)
     assert app.ribbon.isVisible()
     assert app.states.state.value == "listening"
+    app.ribbon.set_question("Old question")
+    app.ribbon.set_sources(("old source",))
+    app.events.answer_reset.emit(1)
+    app.events.answer_delta.emit(1, "Old answer")
+    app.events.notification.emit("Screenshot is ready for the next request.")
     old_effective_opacity = app.ribbon.effective_window_opacity
     config.overlay.opacity = 0.2
     config.overlay.max_height = 222
@@ -805,6 +811,14 @@ async def test_active_rebuild_clears_session_ui_and_applies_saved_overlay_config
     assert settings.readiness_report is None
     assert app.ribbon.maximumHeight() == 222
     assert app.ribbon.effective_window_opacity != old_effective_opacity
+    app.events.answer_delta.emit(1, "Late fragment")
+    assert app.ribbon.question_text == "Waiting for a question…"
+    assert not app.ribbon.source_texts
+    assert not app.ribbon.answer_text and not app.ribbon.answer_browser.toPlainText()
+    assert app.ribbon.notification_label.isHidden() and not app.ribbon.notification_label.text()
+    app.events.answer_reset.emit(2)
+    app.events.answer_delta.emit(2, "New answer")
+    assert app.ribbon.answer_text == app.ribbon.answer_browser.toPlainText() == "New answer"
 
     rebuild.cancel()
     await asyncio.gather(rebuild, return_exceptions=True)

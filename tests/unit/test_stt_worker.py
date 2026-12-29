@@ -129,6 +129,16 @@ def test_source_without_more_audio_packets_still_publishes_final() -> None:
         worker.stop()
 
 
+def test_idle_timeout_counts_silence_packets_already_received(monkeypatch):
+    worker = StreamingSTTWorker(engine=RecordingEngine())
+    worker._process_frame(_frame(AudioSource.SYSTEM, 0, 0.25, 0.2))
+    worker._process_frame(_frame(AudioSource.SYSTEM, 0.2, 0, 0.4))
+    worker._source_activity[AudioSource.SYSTEM] = 10.0
+    monkeypatch.setattr(stt_worker, "monotonic", lambda: 10.25)
+    worker._finish_idle_sources()
+    assert worker.hypothesis_queue.get_nowait().is_final
+
+
 def test_worker_keeps_final_source_language_and_timestamps_separate() -> None:
     engine = RecordingEngine()
     published = []
@@ -750,6 +760,31 @@ def test_final_merges_normalized_overlap_after_real_window_roll() -> None:
     assert engine.final_audio_size == 16_000
 
 
+@pytest.mark.parametrize(
+    ("tail", "expected"),
+    [("gamma delta corrected", "alpha beta gamma delta corrected"), ("", "alpha beta gamma delta")],
+)
+def test_pruning_does_not_commit_a_draft_from_the_current_window(tail, expected):
+    class Engine:
+        texts = iter(
+            ("alpha beta", "alpha beta gamma", "beta gamma delta", "gamma delta draft", tail)
+        )
+
+        def transcribe(self, audio, **kwargs):
+            return TranscriptionResult(next(self.texts), "en", 0.99)
+
+    published = []
+    worker = StreamingSTTWorker(
+        engine=Engine(), on_hypothesis=published.append, partial_window_seconds=1,
+        partial_overlap_seconds=0.5, max_retained_audio_seconds=1.5,
+    )
+    for index in range(4):
+        worker._process_frame(_frame(AudioSource.SYSTEM, index * 0.5, 0.25, 0.5))
+    worker._process_frame(_frame(AudioSource.SYSTEM, 2, 0, 0.6))
+
+    assert [item.text for item in published if item.is_final] == [expected]
+
+
 class UnstableRollEngine:
     def __init__(self) -> None:
         self.partial_calls = 0
@@ -876,7 +911,8 @@ class TimestampGapEngine:
         return TranscriptionResult(text, "en", 0.99)
 
 
-def test_timestamp_gap_at_endpoint_threshold_splits_utterances() -> None:
+@pytest.mark.parametrize("next_start", [10.0, 0.9])
+def test_timestamp_gap_and_silence_together_split_utterances(next_start) -> None:
     engine = TimestampGapEngine()
     finals = []
     worker = StreamingSTTWorker(
@@ -887,8 +923,9 @@ def test_timestamp_gap_at_endpoint_threshold_splits_utterances() -> None:
     )
     for frame in (
         _frame(AudioSource.SYSTEM, 0.0, 0.25, 0.2),
-        _frame(AudioSource.SYSTEM, 10.0, 0.75, 0.2),
-        _frame(AudioSource.SYSTEM, 10.2, 0.0, 0.6),
+        _frame(AudioSource.SYSTEM, 0.2, 0.0, 0.4),
+        _frame(AudioSource.SYSTEM, next_start, 0.75, 0.2),
+        _frame(AudioSource.SYSTEM, next_start + 0.2, 0.0, 0.6),
     ):
         worker.submit(frame)
 
@@ -899,7 +936,7 @@ def test_timestamp_gap_at_endpoint_threshold_splits_utterances() -> None:
     assert engine.final_markers == [pytest.approx(0.25), pytest.approx(0.75)]
     assert [(item.text, item.started_at, item.ended_at) for item in finals] == [
         ("old utterance", 0.0, pytest.approx(0.2)),
-        ("new utterance", 10.0, pytest.approx(10.2)),
+        ("new utterance", next_start, pytest.approx(next_start + 0.2)),
     ]
 
 
@@ -1209,6 +1246,28 @@ def test_slow_decoder_defers_interim_work_but_drains_to_a_final():
         _wait_for(lambda: any(call[1] == 3 for call in engine.calls))
     finally:
         assert worker.stop()
+
+
+def test_slow_decoder_keeps_only_the_overlap_when_pruning_a_live_window():
+    decoded = []
+
+    class Engine:
+        def transcribe(self, audio, **kwargs):
+            decoded.append(len(audio))
+            return TranscriptionResult("spoken words", "en", 1)
+
+    worker = StreamingSTTWorker(
+        engine=Engine(), partial_window_seconds=2, partial_overlap_seconds=0.5,
+        max_retained_audio_seconds=2.5,
+    )
+    for i in range(5):
+        worker.submit(_frame(AudioSource.MICROPHONE, i * 0.25, 0, 0.25))
+    for i in range(11):
+        worker._last_decode_seconds = 0.8
+        worker._process_frame(_frame(AudioSource.SYSTEM, i * 0.25, 0.25, 0.25))
+    worker._process_frame(_frame(AudioSource.SYSTEM, 2.75, 0, 0.6))
+    worker.stop()
+    assert decoded == [24_000, 28_000]  # 1.5 s, then 1.25 s of new audio + 0.5 s overlap.
 
 
 def test_decode_failure_notifies_without_flooding_or_disclosing_exception():

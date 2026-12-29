@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory = $true)][string]$InventoryPath,
     [Parameter(Mandatory = $true)][string]$CollectTocPath,
     [Parameter(Mandatory = $true)][string]$OutputPath,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.7',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.1.8',
     [string]$CachePath = ''
 )
 
@@ -53,7 +53,7 @@ if (-not $payload.wheel_archives_verified) { throw 'Wheel archives were not veri
 $compilerInputs = @(
     'packaging\interview_assistant_online.iss', 'packaging\online_downloads.iss',
     'packaging\online_hardware.iss', 'packaging\cuda_runtime_manifest.json',
-    'packaging\online_legacy_cleanup.iss',
+    'packaging\online_legacy_cleanup.iss', 'packaging\uninstall.iss',
     'scripts\prepare_online_payload.py', 'scripts\fetch_online_payload.py',
     'scripts\build_online_installer.ps1', 'uv.lock', 'packaging\stt_model_manifest.json'
 )

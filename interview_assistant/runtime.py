@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from typing import Literal, Protocol
 
 from PyQt6.QtCore import QObject, pyqtSlot
@@ -276,6 +277,7 @@ class ApplicationRuntime(QObject):
         self._manual_image_path: Path | None = None
         self._manual_capture_generation = 0
         self._paused = False
+        self._resumed_at = float("-inf")
         self._desired_state = ApplicationState.STARTING
         self._recovered_search_results: dict[int, str] = {}
         self._previous_answer: str | None = None
@@ -472,6 +474,8 @@ class ApplicationRuntime(QObject):
         hypothesis: TranscriptHypothesis,
     ) -> DetectedQuestion | None:
         if self._closing or not self._started or self._paused:
+            return None
+        if hypothesis.ended_at <= self._resumed_at:
             return None
         source = hypothesis.source.value
         if hypothesis.is_final:
@@ -702,15 +706,19 @@ class ApplicationRuntime(QObject):
     def _on_pause_toggled(self) -> None:
         if self._closing or not self._started:
             return
-        if self._paused:
-            self.services.audio.resume()
-            self._paused = False
-            self._set_state(self._desired_state)
-            return
-        self.services.audio.pause()
-        self._paused = True
-        self.application.states.transition(ApplicationState.PAUSED)
-        self.application.events.state_changed.emit(ApplicationState.PAUSED.value)
+        try:
+            if self._paused:
+                self.services.audio.resume()
+                self._resumed_at = monotonic()
+            else:
+                self.services.audio.pause()
+            self._paused = not self._paused
+        except Exception:
+            self._paused = True
+            self.application.events.notification.emit(
+                "Recognition paused. Check your audio devices and try resuming."
+            )
+        self._set_state(self._desired_state)
 
     @pyqtSlot()
     def _on_overlay_visibility_toggled(self) -> None:
@@ -837,9 +845,7 @@ class ApplicationRuntime(QObject):
         self._previous_answer = None
         self.services.transcript_store.clear()
         self.services.question_detector.clear_recent()
-        self.application.ribbon.clear_answer()
-        self.application.ribbon.set_question("Waiting for a question…")
-        self.application.ribbon.set_sources(())
+        self.application.ribbon.clear_history()
         if self._started:
             self._set_state(ApplicationState.LISTENING)
 

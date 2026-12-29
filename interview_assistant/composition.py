@@ -542,7 +542,7 @@ class ApplicationController(QObject):
             self.application.readiness_report = None
             self.settings.clear_readiness()
             self.application.overlay_config = self.config.overlay
-            self.application.ribbon.apply_config(self.config.overlay)
+            self.application.ribbon.apply_config(self.config.overlay, provider=self.config.provider)
 
             try:
                 token_reader = (
@@ -634,8 +634,10 @@ class ApplicationController(QObject):
             self._component_generation += 1
 
     def _deactivate_session_ui(self) -> None:
-        self._session_active = False
         self.application.ribbon.hide()
+        if self._session_active:
+            self.application.ribbon.clear_history()
+            self._session_active = False
         self.settings.show()
         if not self.application.is_shutdown:
             self.application.states.transition(ApplicationState.STARTING)

@@ -277,6 +277,7 @@ class LiquidRibbon(QMainWindow):
     affinity_changed = pyqtSignal(AffinityResult)
 
     GEOMETRY_KEY = "overlay/geometry"
+    WAITING_QUESTION = "Waiting for a question…"
     CAPTURE_EXCLUSION_UNAVAILABLE = "Capture exclusion unavailable"
     collapsed_height = 48
     resize_margin = 8
@@ -317,7 +318,7 @@ class LiquidRibbon(QMainWindow):
         self.is_collapsed = False
         self.is_edit_mode = False
         self.answer_text = ""
-        self.question_text = "Waiting for a question…"
+        self.question_text = self.WAITING_QUESTION
         self.source_texts: tuple[str, ...] = ()
         self._fallback_action: str | None = None
         self._fallback_press_global: QPoint | None = None
@@ -369,10 +370,11 @@ class LiquidRibbon(QMainWindow):
             self._refresh_status()
         return result
 
-    def apply_config(self, config: OverlayConfig) -> None:
+    def apply_config(self, config: OverlayConfig, *, provider: str = "lmstudio") -> None:
         """Apply saved visual settings to the existing native overlay window."""
 
         self._config = config
+        self.model_chip.setText("OpenRouter (cloud)" if provider == "openrouter" else "Local model")
         self.effective_window_opacity = _effective_window_opacity(config.opacity)
         self.setWindowOpacity(math.ceil(self.effective_window_opacity * 255) / 255)
         self.surface.set_opacity(config.opacity)
@@ -801,6 +803,13 @@ class LiquidRibbon(QMainWindow):
         value = " · ".join(self.source_texts) if self.source_texts else "—"
         self.sources_label.set_full_text(f"Sources: {value}")
         self._adjust_height()
+
+    def clear_history(self) -> None:
+        self.notification_label.clear()
+        self.notification_label.hide()
+        self.set_question(self.WAITING_QUESTION)
+        self.set_sources(())
+        self.clear_answer()
 
     def clear_answer(self) -> None:
         self._render_timer.stop()

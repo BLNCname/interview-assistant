@@ -424,6 +424,32 @@ def test_hotkey_only_save_updates_live_map_without_invalidating_readiness(
     assert reruns == []
 
 
+def test_start_uses_valid_hotkey_edits_once_and_blocks_conflicts(qtbot, tmp_path) -> None:
+    window, binding, _, _ = _window(qtbot, tmp_path)
+    window.set_readiness_report(_report("ready"))
+    calls = []
+    window.bind_hotkey_updater(lambda bindings: calls.append(bindings[HotkeyAction.PAUSE]))
+    window.settings_saved.connect(lambda: calls.append("saved"))
+    window.start_requested.connect(lambda: calls.append("started"))
+
+    editor = window.hotkey_edits[HotkeyAction.PAUSE]
+    editor.set_binding("ctrl+shift+s")
+    window.start_button.click()
+    assert not calls
+    assert "conflict" in window.notification_label.text().casefold()
+
+    editor.set_binding("ctrl+alt+f11")
+    window.start_button.click()
+    window.start_button.click()
+    assert calls == ["ctrl+alt+f11", "saved", "started", "started"]
+    assert binding.config.hotkeys.pause == "ctrl+alt+f11"
+
+    window.settings_saved.connect(window.clear_readiness)
+    window.restore_default_hotkeys()
+    window.start_button.click()
+    assert calls[-2:] == ["ctrl+shift+p", "saved"]
+
+
 def test_run_checks_with_hotkey_only_edit_saves_and_requests_readiness_once(
     qtbot,
     tmp_path,

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ctypes
 import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from threading import Condition, Event, Lock, RLock, current_thread, get_ident
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Literal, Protocol
@@ -61,6 +63,7 @@ _FUNCTION_KEY = re.compile(r"f(?:[1-9]|1[0-9]|2[0-4])\Z")
 _MODIFIER_ORDER = ("ctrl", "shift", "alt", "win")
 recording_hotkey = Event()
 MOUSE_KEYS = ("mouse_left", "mouse_right", "mouse_middle", "mouse_x1", "mouse_x2")
+_MOUSE_VK = dict(zip(MOUSE_KEYS, (0x01, 0x02, 0x04, 0x05, 0x06), strict=True))
 _NAMED_FINAL_KEYS = frozenset(
     {
         "backspace",
@@ -113,19 +116,24 @@ def _normalize_final(value: str) -> str:
     raise ValueError(f"Unsupported final hotkey key: {value}")
 
 
+def windows_key_name(vk: int) -> str | None:
+    # Qt and pynput must agree even when Ctrl, Shift or the layout changes the character.
+    if vk == 0x20:
+        return "space"
+    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
+        return chr(vk).lower()
+    if 0x60 <= vk <= 0x6F or 0xBA <= vk <= 0xE2:
+        return f"vk_{vk:02x}"
+    return None
+
+
 def _event_key_name(key: object) -> str:
     if isinstance(key, str):
         return _strip_key_prefix(key)
     virtual_key = getattr(key, "vk", None)
-    if sys.platform == "win32":
-        if isinstance(virtual_key, int) and (
-            0x30 <= virtual_key <= 0x39 or 0x41 <= virtual_key <= 0x5A
-        ):
-            # Windows char depends on Ctrl/Shift and the active layout (Ctrl+S
-            # can be '\x13' or 'ы'). VK identity also stays stable on release.
-            return chr(virtual_key).casefold()
-        if isinstance(virtual_key, int) and (0x60 <= virtual_key <= 0x6F or 0xBA <= virtual_key <= 0xE2):
-            return f"vk_{virtual_key:02x}"
+    if sys.platform == "win32" and isinstance(virtual_key, int):
+        if name := windows_key_name(virtual_key):
+            return name
     character = getattr(key, "char", None)
     if isinstance(character, str) and character:
         return _strip_key_prefix(character)
@@ -192,24 +200,37 @@ def _pynput_listener_factory(
     *,
     on_press: Callable[[object], None],
     on_release: Callable[[object], None],
+    sync_pressed: Callable[[], None],
 ) -> Listener:
     # Deliberately lazy: importing this module or constructing HotkeyManager never
     # opens a Windows hook. Production composition opts in by calling start().
     from pynput import keyboard, mouse  # type: ignore[import-untyped]
 
+    def before_key(msg, _data):
+        if msg in (0x0100, 0x0104):  # WM_KEYDOWN, WM_SYSKEYDOWN
+            sync_pressed()
+        return True
+
     def click(_x, _y, button, pressed, *_extra):
         key = "mouse_" + button.name
         if key in MOUSE_KEYS:
+            if pressed and sys.platform == "win32":
+                sync_pressed()
             (on_press if pressed else on_release)(key)
 
     class InputListeners:
         def __init__(self):
-            self.listeners = (keyboard.Listener(on_press=on_press, on_release=on_release),
-                              mouse.Listener(on_click=click))
+            self.listeners = (
+                keyboard.Listener(
+                    on_press=on_press, on_release=on_release, win32_event_filter=before_key
+                ),
+                mouse.Listener(on_click=click),
+            )
 
         def start(self):
             for listener in self.listeners:
                 listener.start()
+                listener.wait()
 
         def stop(self):
             for listener in self.listeners:
@@ -247,14 +268,14 @@ class HotkeyManager:
         listener_factory: ListenerFactory | None = None,
     ) -> None:
         self._events = events
-        self._listener_factory = listener_factory or _pynput_listener_factory
+        self._listener_factory = listener_factory
         self._lock = RLock()
         self._emission_condition = Condition(self._lock)
         self._lifecycle_condition = Condition(Lock())
         self._lifecycle_state: _LifecycleState = "stopped"
         self._stop_teardown_complete = False
         self._bindings: dict[HotkeyAction, HotkeyChord] = {}
-        self._pressed: dict[str, str] = {}
+        self._pressed: dict[int | str, str] = {}
         self._pending: HotkeyAction | None = None
         self._listener: Listener | None = None
         self._generation = 0
@@ -298,7 +319,10 @@ class HotkeyManager:
                 generation = self._generation
 
         try:
-            listener = self._listener_factory(
+            factory = self._listener_factory or partial(
+                _pynput_listener_factory, sync_pressed=lambda: self._sync_pressed(generation)
+            )
+            listener = factory(
                 on_press=lambda key: self._on_press(generation, key),
                 on_release=lambda key: self._on_release(generation, key),
             )
@@ -426,8 +450,22 @@ class HotkeyManager:
     def _on_release(self, generation: int, key: object) -> None:
         self._input(generation, key, False)
 
+    def _sync_pressed(self, generation: int) -> None:
+        # Windows can lose key-up events on desktop switches. Check before the new press.
+        with self._lock:
+            if generation != self._active_generation:
+                return
+            for vk in tuple(self._pressed):
+                if isinstance(vk, int) and not ctypes.windll.user32.GetAsyncKeyState(vk) & 0x8000:
+                    del self._pressed[vk]
+                    self._pending = None
+
     def _input(self, generation: int, key: object, pressed: bool) -> None:
         name = _event_key_name(key)
+        physical: int | str = name
+        if sys.platform == "win32":
+            vk = getattr(getattr(key, "value", key), "vk", None)
+            physical = vk or _MOUSE_VK.get(name) or name
         try:
             token = _normalize_modifier(name) or _normalize_final(name)
         except ValueError:
@@ -440,10 +478,10 @@ class HotkeyManager:
                 self._pending = None
                 return
             if pressed:
-                if name in self._pressed:
+                if physical in self._pressed:
                     return
                 already_held = token in self._pressed.values()
-                self._pressed[name] = token
+                self._pressed[physical] = token
                 if already_held:
                     return
                 keys = frozenset(self._pressed.values())
@@ -461,7 +499,7 @@ class HotkeyManager:
                     self._pending = action
                     return
             else:
-                if self._pressed.pop(name, None) is None or token in self._pressed.values():
+                if self._pressed.pop(physical, None) is None or token in self._pressed.values():
                     return
                 action, self._pending = self._pending, None
             if action is None:

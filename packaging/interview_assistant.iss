@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.7"
+  #define AppVersion "0.1.8"
 #endif
 #ifndef DistPath
   #define DistPath "..\dist\InterviewAssistant"
@@ -36,8 +36,11 @@ SetupIconFile={#SourcePath}\..\assets\branding\interview-assistant.ico
 WizardStyle=modern
 SetupLogging=yes
 CloseApplications=yes
+AppMutex=InterviewAssistantRunning
 RestartApplications=no
 UninstallDisplayIcon={app}\InterviewAssistant.exe
+
+#include "uninstall.iss"
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked

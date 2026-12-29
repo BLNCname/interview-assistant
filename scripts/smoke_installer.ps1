@@ -195,6 +195,7 @@ if ($RepeatInstall) {
 $uninstall = Start-Process `
     -FilePath $uninstaller `
     -ArgumentList @(
+        "/KEEPDATA=1",
         "/VERYSILENT",
         "/SUPPRESSMSGBOXES",
         "/NORESTART",

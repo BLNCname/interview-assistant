@@ -74,6 +74,101 @@ def test_failure_tries_other_adapter_and_never_publishes_unverified_profile(prep
     assert load_profile(path) == result
 
 
+def test_normal_cuda_can_pass_without_forced_compilation(preparation, monkeypatch):
+    path, workers, _ = preparation
+    monkeypatch.setattr(automatic, "detect_adapters", lambda: [RTX])
+
+    def run(kind, model, gpu, precision):
+        workers.append((kind, gpu))
+        if kind == "cuda-encoder":
+            raise ModelUnavailable("CUDA compiler failed")
+
+    monkeypatch.setattr(automatic, "_run_worker", run)
+    result = automatic.prepare_hardware(path, lambda _: None)
+    assert workers == [("cuda-encoder", RTX), ("inference", RTX)]
+    assert result["device"] == "cuda" and "PTX" not in result["compilation"]
+
+
+@pytest.mark.parametrize("error,message", [
+    (RuntimeError("mkl_malloc: failed to allocate memory (private path)"), "Insufficient memory"),
+    (automatic.SpeechTestFailed("private path"), "speech test"),
+])
+def test_worker_reports_actionable_failures_without_raw_errors(monkeypatch, error, message):
+    def fail(*args):
+        raise error
+
+    monkeypatch.setattr(automatic, "_verify_worker", fail)
+    code = automatic.cli(["--stt-worker", "inference", "--device", "cpu", "--model", "base"], Path)
+    monkeypatch.setattr(automatic.subprocess, "run",
+                        lambda args, **kw: automatic.subprocess.CompletedProcess(args, code))
+    with pytest.raises(ModelUnavailable, match=message) as caught:
+        automatic._run_worker("inference", "base", CPU, "int8")
+    assert "private" not in str(caught.value)
+
+
+def test_upgrade_preserves_settings_and_previously_verified_device(preparation, monkeypatch):
+    path, _, _ = preparation
+    old = AppConfig()
+    old.provider = "openrouter"
+    old.openrouter.text_model = "vendor/chat"
+    old.audio.system_device_id = "speakers"
+    old.audio.microphone_device_id = "microphone"
+    old.audio.language = "ru"
+    old.hotkeys.pause = "ctrl+alt+f11"
+    old.overlay.opacity = 0.63
+    old.save(path)
+    original = path.read_bytes()
+    monkeypatch.setattr(automatic, "detect_adapters", lambda: [RADEON])
+    profile = automatic.prepare_hardware(path, lambda _: None, model_name="small")
+    profile["version"] = "0.1.7"
+    automatic.save_json(profile_path(path), profile)
+    monkeypatch.setattr("interview_assistant.stt.profile.__version__", "0.1.8")
+    monkeypatch.setattr(automatic, "__version__", "0.1.8")
+    monkeypatch.setattr(automatic, "detect_adapters", lambda: [RTX, RADEON])
+    assert not automatic.needs_first_run(path)
+    expected = AppConfig.load(path)
+    assert (expected.audio.device, expected.audio.gpu_index, expected.audio.stt_model) == ("directml", 2, "small")
+    result = automatic.prepare_hardware(path, lambda _: None)
+    assert result["version"] == "0.1.8"
+    assert result["device"] == "directml"
+    assert path.read_bytes() == original and AppConfig.load(path) == expected
+    assert automatic.prepare_hardware(path, lambda _: None, force_auto=True)["device"] == "cuda"
+
+
+def test_upgrade_keeps_legacy_audio_preferences_on_next_save(preparation, monkeypatch):
+    path, _, _ = preparation
+    path.write_text("audio: {device: cpu, stt_model: tiny, compute_type: float32}")
+    monkeypatch.setattr(automatic, "detect_adapters", lambda: [RTX])
+    AppConfig.load(path).save(path)
+    result = automatic.prepare_hardware(path, lambda _: None)
+    assert (result["device"], result["compute_type"], result["stt_model"]) == ("cpu", "float32", "tiny")
+    assert automatic.prepare_hardware(path, lambda _: None, if_needed=True, model_name="base")["stt_model"] == "base"
+
+
+def test_upgrade_rechecks_configured_gpu_instead_of_stale_profile(preparation, monkeypatch):
+    path, workers, _ = preparation
+    first = Adapter("cuda", 0, "Other GPU", RTX.memory, RTX.capability)
+    monkeypatch.setattr(automatic, "detect_adapters", lambda: [first, RTX])
+    profile = automatic.prepare_hardware(path, lambda _: None)
+    assert profile["gpu_index"] == 0
+    profile["compute_type"] = "float16"
+    automatic.save_json(profile_path(path), profile)
+    path.write_text("audio: {gpu_index: 1, saved_preferences: [gpu_index]}")
+    result = automatic.prepare_hardware(path, lambda _: None)
+    assert (result["gpu_index"], result["compute_type"]) == (1, "float16")
+    assert workers[-1] == ("inference", RTX, "float16")
+
+
+def test_malformed_hardware_profile_cannot_block_startup(preparation):
+    path, _, _ = preparation
+    profile_path(path).write_text(json.dumps({
+        "version": automatic.__version__, "status": "ready", "speech_verified": True,
+        "device": [], "adapter_name": "bad",
+    }))
+    assert not load_profile(path)
+    assert AppConfig.load(path).audio.stt_model == "base"
+
+
 def test_manual_config_preserved_and_deferred_portable_can_retry(preparation, monkeypatch):
     path, _, _ = preparation
     path.write_text("audio: {device: cpu, stt_model: tiny, language: ru}\n", encoding="utf-8")

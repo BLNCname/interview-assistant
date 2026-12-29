@@ -152,6 +152,7 @@ class ReadinessRunner:
 
     async def _run_check(self, check: ReadinessCheck) -> CheckResult:
         # Keep network dependencies out of the cheap offline --self-test path.
+        from pydantic import ValidationError
         from interview_assistant.providers.openrouter import OpenRouterError
         from interview_assistant.stt.download import ModelUnavailable
 
@@ -176,6 +177,14 @@ class ReadinessRunner:
             ))
         except ModelUnavailable as error:
             outcome = ProbeOutcome("failed", str(error))
+        except ValidationError as error:
+            endpoint = {"NativeModelList": "/api/v1/models", "OpenAIModelList": "/v1/models",
+                        "LoadResult": "/api/v1/models/load"}.get(error.title)
+            outcome = ProbeOutcome(
+                "failed",
+                f"Unexpected LM Studio response from {endpoint}. Check LM Studio and assistant versions."
+                if endpoint else "ValidationError: readiness probe failed",
+            )
         except Exception as error:
             # Probe exception text may contain a token, URL, device name, or transcript.
             outcome = ProbeOutcome("failed", f"{type(error).__name__}: readiness probe failed")

@@ -64,6 +64,39 @@ def test_invalid_download_is_never_published(tmp_path, monkeypatch):
     assert not (tmp_path / "weights").exists()
 
 
+@pytest.mark.parametrize("status", [403, 416, 206])
+def test_rejected_or_invalid_resume_retries_without_range(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(download.time, "sleep", lambda _: None)
+    data = b"valid"
+    file = download.ModelFile("weights", len(data), hashlib.sha256(data).hexdigest())
+    target = tmp_path / "weights"
+    partial = target.with_suffix(".part")
+    partial.write_bytes(data[:2])
+    ranges = []
+
+    def serve(request):
+        ranges.append(request.headers.get("range"))
+        if len(ranges) == 1:
+            return httpx.Response(status, headers={"Content-Range": "bytes 0-4/5"})
+        assert partial.read_bytes() == data[:2]
+        return httpx.Response(200, content=data)
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        download._fetch(client, target, file, "/pinned", lambda _: None)
+    assert ranges == ["bytes=2-", None]
+    assert target.read_bytes() == data
+
+
+def test_verified_local_snapshot_never_needs_network_configuration(tmp_path, monkeypatch):
+    file = download.ModelFile("weights", 2, hashlib.sha256(b"ok").hexdigest())
+    data = download.Snapshot("test/repo", "a" * 40, (file,))
+    root = tmp_path / "stt" / data.revision
+    root.mkdir(parents=True)
+    (root / file.path).write_bytes(b"ok")
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "absent.pem"))
+    assert download.prepare_snapshot(data, cache=tmp_path, download=False, progress=lambda _: None) == root
+
+
 def test_catalog_contains_pinned_weights_and_matching_gpu_encoders():
     for name in download.MODEL_LABELS:
         for part in ("model", "encoder"):

@@ -195,9 +195,9 @@ class AppConfig(BaseModel):
         data = config.model_dump()
         from interview_assistant.stt.profile import explicit_fields, load_profile
 
+        explicit = explicit_fields(raw)
         hardware = load_profile(path)
         if hardware:
-            explicit = explicit_fields(raw)
             if "device" not in explicit or config.audio.device == hardware["device"]:
                 for key in ("device", "compute_type", "gpu_index"):
                     if key not in explicit:
@@ -217,8 +217,13 @@ class AppConfig(BaseModel):
         if ("STT_DEVICE" in values and "STT_COMPUTE_TYPE" not in values
                 and data["audio"]["device"] in {"cpu", "openvino", "directml"}
                 and data["audio"]["compute_type"] in {"float16", "int8_float16"}
-                and "compute_type" not in explicit_fields(raw)):
+                and "compute_type" not in explicit):
             data["audio"]["compute_type"] = "int8"
+        # A first Save after upgrading must retain selections from pre-preference YAML.
+        if "saved_preferences" not in raw.get("audio", {}):
+            data["audio"]["saved_preferences"] = [
+                key for key in ("stt_model", "device", "compute_type", "gpu_index") if key in explicit
+            ]
         _repair_legacy_audio(data)
         result = cls.model_validate(data)
         if result.mcp.config_path:

@@ -9,21 +9,26 @@ from PyQt6.QtWidgets import QDialog, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from interview_assistant.stt.automatic import executable_args
 from interview_assistant.stt.profile import defer_setup, load_profile
+from .theme import apply_native_dark_title_bar
 
 
 def prepare_dialog(config: Path, parent: QWidget | None = None, *, model: str | None = None) -> dict:
     dialog = QDialog(parent)
     dialog.setWindowTitle("Prepare speech recognition")
+    apply_native_dark_title_bar(dialog)
     layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(20, 18, 20, 18)
+    layout.setSpacing(14)
     label = QLabel("Detecting your graphics adapter and preparing the speech model…")
     label.setTextFormat(Qt.TextFormat.PlainText)
     label.setWordWrap(True)
-    label.setMinimumWidth(370)
+    label.setFixedWidth(410)
+    label.setMinimumHeight(3 * label.fontMetrics().lineSpacing())
     layout.addWidget(label)
     button = QPushButton("Skip for now")
     layout.addWidget(button)
     process = QProcess(dialog)
-    process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+    process.setStandardErrorFile(QProcess.nullDevice())
     args = executable_args("--prepare-stt", "--config", str(config))
     if model is not None:
         args.extend(("--force-auto", "--model", model))
@@ -33,14 +38,17 @@ def prepare_dialog(config: Path, parent: QWidget | None = None, *, model: str | 
             line = bytes(process.readLine()).decode("utf-8", errors="replace").strip()
             if line:
                 label.setText(line)
+                dialog.adjustSize()
 
     def finished(code, status):
         progress()
         if not code and status == QProcess.ExitStatus.NormalExit:
             dialog.accept()
         else:
-            label.setText("Preparation failed. Check your connection or graphics driver and retry in Settings → Audio.")
-            button.setText("Open settings")
+            if "preparation failed." not in label.text().lower():
+                label.setText("Preparation stopped unexpectedly. Retry in Settings → Audio.")
+            button.setText("Back to Audio" if model is not None else "Open settings")
+            dialog.adjustSize()
 
     def failed(error):
         if error == QProcess.ProcessError.FailedToStart:
@@ -50,7 +58,7 @@ def prepare_dialog(config: Path, parent: QWidget | None = None, *, model: str | 
     process.finished.connect(finished)
     process.errorOccurred.connect(failed)
     button.clicked.connect(dialog.reject)
-    QTimer.singleShot(0, lambda: process.start(args[0], args[1:]))
+    QTimer.singleShot(0, lambda: dialog.isVisible() and process.start(args[0], args[1:]))
     accepted = dialog.exec() == QDialog.DialogCode.Accepted
     if process.state() != QProcess.ProcessState.NotRunning:
         pid = process.processId()

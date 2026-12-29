@@ -6,10 +6,13 @@ from pathlib import Path
 from threading import Event
 
 import pytest
+import respx
 
 from interview_assistant.audio.devices import AudioDevice
 from interview_assistant.capture.worker import CaptureResult
 from interview_assistant.config import AppConfig
+from interview_assistant.lmstudio.client import LMStudioClient
+from interview_assistant.lmstudio.registry import ModelRegistry
 from interview_assistant.diagnostics.probes import ProductionReadinessProbes
 from interview_assistant.diagnostics.readiness import (
     READINESS_CHECK_NAMES,
@@ -203,6 +206,40 @@ async def test_production_adapter_supplies_full_catalog_without_fake_preferred_s
     assert hotkeys.started == hotkeys.stopped == 1
 
 
+@pytest.mark.parametrize("attention", ["auto", "on", "off", True, False, "invalid-private-value"])
+@respx.mock
+async def test_mixed_lm_studio_catalog_checks_selected_loaded_llm(attention):
+    base = "http://127.0.0.1:1234"
+    respx.get(base + "/v1/models").respond(json={"object": "list", "data": [{"id": "qwen"}]})
+    respx.get(base + "/api/v1/models").respond(json={"models": [
+        {"type": "decision", "publisher": "local", "key": "router", "display_name": "Router",
+         "size_bytes": 1, "loaded_instances": [], "max_context_length": None},
+        {"type": "llm", "publisher": "local", "key": "qwen", "display_name": "Qwen",
+         "size_bytes": 1, "max_context_length": 8192,
+         "capabilities": {"vision": True, "trained_for_tool_use": True},
+         "loaded_instances": [{"id": "qwen:1", "config": {
+             "context_length": 4096, "flash_attention": attention,
+         }}]},
+    ]})
+    async with LMStudioClient("127.0.0.1", 1234, None) as client:
+        probes, _ = _probes()
+        probes.config.lmstudio.preferred_device_name = ""
+        probes.client = client
+        probes.registry = ModelRegistry(client)
+        report = await ReadinessRunner(build_readiness_checks(probes.as_mapping())).run()
+        await probes.aclose()
+    assert report.by_name("preferred_device").status == "ready"
+    checks = [report.by_name(name) for name in (
+        "model_discovery", "duplicate_instances", "model_load_warmup", "streaming_ttft",
+    )]
+    if attention == "invalid-private-value":
+        assert not report.can_start
+        assert all("/api/v1/models" in c.message and attention not in c.message for c in checks)
+    else:
+        assert report.can_start
+        assert all(c.status == "ready" for c in checks)
+
+
 async def test_unavailable_firecrawl_is_named_and_does_not_block_interview() -> None:
     requested = []
 
@@ -297,15 +334,35 @@ async def test_cuda_stt_shared_inference_is_single_flight_and_required() -> None
 
 
 async def test_cuda_stt_warm_up_failure_blocks_readiness() -> None:
+    calls = []
+
     async def failed_warm_up() -> None:
+        calls.append("load")
         raise RuntimeError("synthetic STT inference failed")
 
-    probes, _ = _probes(stt_warm_up=failed_warm_up)
+    async def fixture(lang):
+        calls.append(lang)
+        return True
+
+    probes, _ = _probes(stt_warm_up=failed_warm_up, stt_fixture=fixture)
 
     report = await ReadinessRunner(build_readiness_checks(probes.as_mapping())).run()
 
     assert report.by_name("cuda_stt").status == "failed"
+    assert calls == ["load"]
     assert not report.can_start
+    await probes.aclose()
+
+
+async def test_invalid_cuda_index_never_loads_speech_model() -> None:
+    async def warm_up():
+        pytest.fail("A missing GPU cannot run inference")
+
+    probes, _ = _probes(stt_warm_up=warm_up, cuda_device_count=lambda: 1)
+    probes.config.audio.gpu_index = 1
+    report = await ReadinessRunner(build_readiness_checks(probes.as_mapping())).run()
+    assert not report.can_start and "GPU index" in report.by_name("cuda_stt").message
+    assert "skipped" in report.by_name("stt_ru_fixture").message
     await probes.aclose()
 
 

@@ -18,7 +18,8 @@ def defer_setup(config_path: Path) -> None:
 
 def setup_deferred(config_path: Path) -> bool:
     try:
-        return json.loads(config_path.with_suffix(".stt-deferred.json").read_text("utf-8")).get("version") == __version__
+        marker = json.loads(config_path.with_suffix(".stt-deferred.json").read_text("utf-8"))
+        return isinstance(marker, dict) and bool(marker.get("version"))
     except (OSError, ValueError, AttributeError, UnicodeError):
         return False
 
@@ -29,11 +30,13 @@ def load_profile(config_path: Path) -> dict:
         if path.stat().st_size > 65536:
             return {}
         profile = json.loads(path.read_text("utf-8"))
-        if not isinstance(profile, dict) or profile.get("version") != __version__:
+        # A release number is not a hardware or profile format change.
+        if not isinstance(profile, dict) or profile.get("speech_verified") is not True:
             return {}
-        if profile.get("status") != "ready" or profile.get("device") not in {"cpu", "cuda", "openvino", "directml"}:
+        if (profile.get("status") != "ready" or not isinstance(profile.get("adapter_name"), str)
+                or profile.get("device") not in ("cpu", "cuda", "openvino", "directml")):
             return {}
-        if (profile.get("compute_type") not in {"float16", "float32", "int8_float16", "int8"}
+        if (profile.get("compute_type") not in ("float16", "float32", "int8_float16", "int8")
                 or type(profile.get("gpu_index")) is not int or profile["gpu_index"] < 0
                 or not isinstance(profile.get("stt_model"), str) or not profile["stt_model"].strip()):
             return {}

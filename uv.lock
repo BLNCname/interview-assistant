@@ -430,7 +430,7 @@ wheels = [
 
 [[package]]
 name = "interview-assistant"
-version = "0.1.7"
+version = "0.1.8"
 source = { editable = "." }
 dependencies = [
     { name = "ctranslate2" },

@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.7"
+  #define AppVersion "0.1.8"
 #endif
 #ifndef DistPath
   #define DistPath "..\dist\InterviewAssistant"
@@ -33,8 +33,11 @@ WizardStyle=modern
 SetupLogging=yes
 SetupMutex=InterviewAssistantOnlineSetup
 CloseApplications=yes
+AppMutex=InterviewAssistantRunning
 RestartApplications=no
 UninstallDisplayIcon={app}\InterviewAssistant.exe
+
+#include "uninstall.iss"
 
 [Tasks]
 Name: "preparestt"; Description: "Detect the GPU, download Whisper Base and prepare local speech recognition (recommended)"

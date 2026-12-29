@@ -393,6 +393,23 @@ def test_worker_pause_resume_and_stop_lifecycle_is_safe() -> None:
     assert backend.close_count == 1
 
 
+def test_pause_stops_both_streams_even_if_first_stop_fails(monkeypatch) -> None:
+    from interview_assistant.audio.worker import AudioWorker
+
+    def fail_stop():
+        raise RuntimeError("Audio capture thread did not stop")
+
+    backend = FakeAudioBackend()
+    worker = AudioWorker("system", "mic", backend_factory=lambda: backend)
+    worker.start()
+    with monkeypatch.context() as patch:
+        patch.setattr(backend.streams["system"], "stop_stream", fail_stop)
+        with pytest.raises(RuntimeError, match="did not stop"):
+            worker.pause()
+    assert backend.streams["mic"].stop_count == 1
+    worker.stop()
+
+
 def test_worker_failed_resume_stays_paused_rolls_back_and_can_retry() -> None:
     from interview_assistant.audio.worker import AudioWorker
 

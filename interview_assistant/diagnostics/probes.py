@@ -266,6 +266,8 @@ class ProductionReadinessProbes:
         count = await asyncio.shield(self._cuda_count_task)
         if count <= 0:
             return ProbeOutcome("failed", "No CUDA device is available for streaming STT")
+        if self.config.audio.gpu_index >= count:
+            return ProbeOutcome("failed", "Selected CUDA GPU is unavailable. Check GPU index in Audio.")
         await self._warm_stt()
         return ProbeOutcome(
             "ready",
@@ -289,6 +291,9 @@ class ProductionReadinessProbes:
                 "warning",
                 f"{language.upper()} STT fixture was not verified on this machine",
             )
+        # All three checks share one model load, including its failure.
+        if (await self._cuda_stt()).status == "failed":
+            return ProbeOutcome("warning", "Speech test skipped because the device is unavailable.")
         async with self._fixture_lock:
             try:
                 passed = await fixture(language)
@@ -344,9 +349,11 @@ class ProductionReadinessProbes:
     async def _preferred_device(self) -> ProbeOutcome:
         if self.config.provider == "openrouter":
             return ProbeOutcome("ready", "Inference is managed by OpenRouter")
-        output = (await self._lmlink_output()).casefold()
         preferred = self.config.lmstudio.preferred_device_name.strip()
-        if preferred and preferred.casefold() in output:
+        if not preferred:
+            return ProbeOutcome("ready", "No preferred LM Link device configured")
+        output = (await self._lmlink_output()).casefold()
+        if preferred.casefold() in output:
             return ProbeOutcome(
                 "warning",
                 "Configured device appears in LM Link status, but REST routing cannot be verified",

@@ -191,8 +191,14 @@ class AudioWorker:
                     return
                 self._paused = True
                 streams = tuple(self._streams.values())
+            errors = []
             for stream in streams:
-                stream.stop_stream()
+                try:
+                    stream.stop_stream()
+                except Exception as error:
+                    errors.append(error)
+            if errors:
+                raise errors[0]
 
     def resume(self) -> None:
         with self._lifecycle_lock:

@@ -1,12 +1,19 @@
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
+from itertools import permutations
 from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
+from PyQt6.QtCore import QEvent, QTimer, Qt
+from PyQt6.QtGui import QKeyEvent
+from PyQt6.QtTest import QTest
+from PyQt6.QtWidgets import QApplication, QWidget
 
 from interview_assistant.events import EventBus
+from interview_assistant.ui.hotkey_recorder import HotkeyRecorder
 from interview_assistant.utils.hotkeys import (
     DEFAULT_HOTKEY_BINDINGS,
     HotkeyAction,
@@ -14,6 +21,8 @@ from interview_assistant.utils.hotkeys import (
     HotkeyManager,
     normalize_bindings,
 )
+
+DEFAULT_BINDINGS = {action.value: chord for action, chord in DEFAULT_HOTKEY_BINDINGS.items()}
 
 
 class FakeListener:
@@ -60,6 +69,121 @@ def test_default_hotkeys_cover_every_action_once() -> None:
     assert DEFAULT_HOTKEY_BINDINGS[HotkeyAction.OVERLAY_INTERACTION] == "ctrl+shift+i"
 
 
+@pytest.fixture
+def recorder(qtbot):
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    yield HotkeyRecorder(parent, "Pause")
+
+
+def test_recorder_cancel_through_native_window_keeps_original_binding(recorder) -> None:
+    def cancel():
+        point = recorder.cancel.mapTo(recorder, recorder.cancel.rect().center())
+        QTest.mouseClick(recorder.windowHandle(), Qt.MouseButton.LeftButton, pos=point)
+        if recorder.isVisible():
+            recorder.accept()
+
+    QTimer.singleShot(0, cancel)
+    assert recorder.record() == ""
+    assert recorder.result() == recorder.DialogCode.Rejected
+
+
+def test_recorder_keeps_modifiers_held_before_opening(recorder) -> None:
+    def type_key():
+        for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            event = QKeyEvent(kind, Qt.Key.Key_P, Qt.KeyboardModifier.ControlModifier)
+            QApplication.sendEvent(recorder, event)
+        if recorder.isVisible():
+            recorder.reject()
+
+    QTimer.singleShot(0, type_key)
+    assert recorder.record() == "ctrl+p"
+
+
+@pytest.fixture
+def windows_input(monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows pynput backend")
+    import ctypes
+    from pynput import keyboard, mouse  # type: ignore[import-untyped]
+
+    down: set[int] = set()
+    monkeypatch.setattr(ctypes.windll.user32, "GetAsyncKeyState", lambda vk: 0x8000 if vk in down else 0)
+    # Drive pynput's native callbacks without installing any system-wide hooks.
+    listeners: list = []
+    for listener in (keyboard.Listener, mouse.Listener):
+        monkeypatch.setattr(listener, "start", lambda self: listeners.append(self))
+        monkeypatch.setattr(listener, "wait", lambda self: None)
+
+    def press(vk):
+        listeners[0]._event_filter(0x100, SimpleNamespace(vkCode=vk))
+        down.add(vk)
+        listeners[0]._process(0x100, vk)
+
+    def release(vk):
+        down.remove(vk)
+        listeners[0]._process(0x101, vk)
+
+    return press, release, down, listeners
+
+
+@pytest.mark.parametrize("keys,expected", [
+    (((Qt.Key.Key_F8, 0x77), (Qt.Key.Key_Control, 0xA2), (Qt.Key.Key_Shift, 0xA0)),
+     ("f8", "ctrl+f8", "ctrl+shift+f8")),
+    (((Qt.Key.Key_A, 0x41), (Qt.Key.Key_B, 0x42), (Qt.Key.Key_C, 0x43)),
+     ("a", "a+b", "a+b+c")),
+    (((Qt.Key.Key_J, 0x4A), (Qt.Key.Key_Alt, 0xA4), (Qt.Key.Key_Control, 0xA2)),
+     ("j", "alt+j", "ctrl+alt+j")),
+])
+def test_custom_shortcuts_from_recording_to_windows_events(qtbot, tmp_path, windows_input, keys, expected):
+    from interview_assistant.config import AppConfig
+    from tests.unit.test_settings import _window
+
+    path = tmp_path / "settings.yaml"
+    (tmp_path / ".env").touch()
+    window, binding, _, _ = _window(qtbot, tmp_path)
+    window.navigation_list.setCurrentRow(window.page_stack.indexOf(window.hotkeys_page))
+    window.show()
+    actions = (HotkeyAction.PAUSE, HotkeyAction.SCREENSHOT, HotkeyAction.FORCE_REQUEST)
+    for size, action in enumerate(actions, 1):
+        def record(chord=keys[:size]):
+            dialog = QApplication.activeModalWidget()
+            for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+                for key, vk in chord:
+                    event = QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier, 0, vk, 0)
+                    QApplication.sendEvent(dialog, event)
+            if dialog.isVisible():
+                dialog.reject()
+
+        QTimer.singleShot(0, record)
+        window.hotkey_edits[action].click()
+        assert window.hotkey_edits[action].binding == expected[size - 1]
+    assert window.save()
+    binding.config.save(path)
+    loaded = AppConfig.load(path).hotkeys.as_bindings()
+    assert tuple(loaded[action] for action in actions) == expected
+
+    bus, received = EventBus(), []
+    bus.pause_toggled.connect(lambda: received.append(1))
+    bus.screenshot_requested.connect(lambda: received.append(2))
+    bus.force_request.connect(lambda: received.append(3))
+    press, release, _, _ = windows_input
+    manager = HotkeyManager(bus, loaded)
+    manager.start()
+    try:
+        for size in (1, 2, 3):
+            for pressed in permutations(keys[:size]):
+                for released in permutations(keys[:size]):
+                    received.clear()
+                    for _, vk in (*pressed, pressed[-1]):  # Include a key repeat.
+                        press(vk)
+                    for _, vk in released:
+                        release(vk)
+                    assert received == [size], (pressed, released)
+    finally:
+        manager.stop()
+
+
 def test_overlay_interaction_hotkey_emits_the_matching_signal() -> None:
     events = EventBus()
     received: list[str] = []
@@ -87,6 +211,35 @@ def test_chord_has_stable_portable_text() -> None:
     assert chord.to_portable_text() == "ctrl+shift+i"
 
 
+def test_windows_missed_release_does_not_block_defaults_or_live_rebind(windows_input) -> None:
+    from pynput import mouse  # type: ignore[import-untyped]
+
+    press, _, down, listeners = windows_input
+    bus = EventBus()
+    received = []
+    bus.pause_toggled.connect(lambda: received.append("pause"))
+    manager = HotkeyManager(bus, DEFAULT_BINDINGS)
+    manager.start()
+    try:
+        _, ms = listeners
+        press(0x5B)  # Win+L followed by releases on another desktop.
+        press(0x4C)
+        down.clear()
+        press(0xA2)
+        press(0xA0)
+        press(0x50)
+        press(0x50)
+        assert received == ["pause"]
+        manager.update_bindings({**DEFAULT_BINDINGS, "pause": "alt+mouse_x2"})
+        down.clear()
+        ms.on_click(1, 1, mouse.Button.left, True, False)
+        press(0xA4)
+        ms.on_click(1, 1, mouse.Button.x2, True, False)
+        assert received == ["pause", "pause"]
+    finally:
+        manager.stop()
+
+
 @pytest.mark.parametrize("character", ["\x13", "ы", "Ы", None])
 def test_windows_screenshot_uses_virtual_key_when_character_is_transformed(
     monkeypatch, character,
@@ -101,7 +254,7 @@ def test_windows_screenshot_uses_virtual_key_when_character_is_transformed(
     events.screenshot_requested.connect(lambda: received.append("screenshot"))
     factory = ListenerFactory()
     manager = HotkeyManager(
-        events, DEFAULT_HOTKEY_BINDINGS, listener_factory=factory,
+        events, DEFAULT_BINDINGS, listener_factory=factory,
     )
     manager.start()
     try:
@@ -300,7 +453,7 @@ def test_all_actions_emit_only_their_event_bus_signal(qtbot) -> None:
 
     factory = ListenerFactory()
     bindings = {
-        action: f"ctrl+alt+f{index}"
+        action.value: f"ctrl+alt+f{index}"
         for index, action in enumerate(signal_names, start=7)
     }
     manager = HotkeyManager(events, bindings, listener_factory=factory)
@@ -487,8 +640,8 @@ def test_stop_waits_for_inflight_signal_emission_to_finish() -> None:
     def factory(*, on_press, on_release) -> ObservableStopListener:
         return ObservableStopListener(on_press, on_release)
 
-    manager = HotkeyManager(  # type: ignore[arg-type]
-        BlockingEvents(),
+    manager = HotkeyManager(
+        BlockingEvents(),  # type: ignore[arg-type]
         {HotkeyAction.PAUSE: "ctrl+p"},
         listener_factory=factory,
     )
@@ -547,8 +700,8 @@ def test_external_stop_and_reentrant_emitter_stop_do_not_deadlock() -> None:
     def factory(*, on_press, on_release) -> ObservableStopListener:
         return ObservableStopListener(on_press, on_release)
 
-    manager = HotkeyManager(  # type: ignore[arg-type]
-        ReentrantEvents(),
+    manager = HotkeyManager(
+        ReentrantEvents(),  # type: ignore[arg-type]
         {HotkeyAction.PAUSE: "ctrl+p"},
         listener_factory=factory,
     )
@@ -590,8 +743,8 @@ def test_reentrant_emitter_stop_keeps_barrier_visible_to_external_stop() -> None
         pause_toggled = ReentrantBlockingSignal()
 
     factory = ListenerFactory()
-    manager = HotkeyManager(  # type: ignore[arg-type]
-        ReentrantEvents(),
+    manager = HotkeyManager(
+        ReentrantEvents(),  # type: ignore[arg-type]
         {HotkeyAction.PAUSE: "ctrl+p"},
         listener_factory=factory,
     )
@@ -651,8 +804,8 @@ def test_start_waits_until_stop_drain_is_fully_finalized() -> None:
             second_factory_called.set()
         return listener
 
-    manager = HotkeyManager(  # type: ignore[arg-type]
-        BlockingEvents(),
+    manager = HotkeyManager(
+        BlockingEvents(),  # type: ignore[arg-type]
         {HotkeyAction.PAUSE: "ctrl+p"},
         listener_factory=factory,
     )
@@ -728,8 +881,8 @@ def test_start_failure_cleanup_does_not_deadlock_reentrant_emitter_stop() -> Non
         listener = FailingStartListener(on_press, on_release)
         return listener
 
-    manager = HotkeyManager(  # type: ignore[arg-type]
-        ReentrantEvents(),
+    manager = HotkeyManager(
+        ReentrantEvents(),  # type: ignore[arg-type]
         {HotkeyAction.PAUSE: "ctrl+p"},
         listener_factory=factory,
     )

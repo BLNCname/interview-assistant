@@ -1188,6 +1188,31 @@ async def test_action_failure_is_visible_without_leaking_backend_details(
     await runtime.shutdown()
 
 
+@pytest.mark.parametrize("operation", ["pause", "resume"])
+async def test_audio_toggle_failure_stays_paused_and_allows_retry(
+    qtbot, tmp_path: Path, monkeypatch, operation
+) -> None:
+    def fail():
+        raise OSError("private device detail")
+
+    app = InterviewApplication.for_test()
+    qtbot.addWidget(app.ribbon)
+    messages = []
+    app.events.notification.connect(messages.append)
+    runtime, services, _ = _runtime(app, capture=_ParityCapture(tmp_path / "manual.jpg"))
+    await runtime.start()
+    if operation == "resume":
+        app.events.pause_toggled.emit()
+    with monkeypatch.context() as patch:
+        patch.setattr(services.audio, operation, fail)
+        runtime._on_pause_toggled()
+    assert app.states.state.value == "paused"
+    assert len(messages) == 1 and "private" not in messages[0]
+    app.events.pause_toggled.emit()
+    assert app.states.state.value == "listening"
+    await runtime.shutdown()
+
+
 async def test_paused_runtime_ignores_late_stt_finals(qtbot, tmp_path: Path) -> None:
     app = InterviewApplication.for_test()
     qtbot.addWidget(app.ribbon)
@@ -1197,7 +1222,11 @@ async def test_paused_runtime_ignores_late_stt_finals(qtbot, tmp_path: Path) -> 
     app.events.pause_toggled.emit()
     await _wait_until(lambda: app.states.state.value == "paused")
 
-    await runtime.handle_hypothesis(_hypothesis("Explain a binary search tree"))
+    late = _hypothesis("Explain a binary search tree")
+    await runtime.handle_hypothesis(late)
+    app.events.pause_toggled.emit()
+    await _wait_until(lambda: app.states.state.value == "listening")
+    await runtime.handle_hypothesis(late)
 
     assert client.payloads == []
     assert len(services.transcript_store) == 0

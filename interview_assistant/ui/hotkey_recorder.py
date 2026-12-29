@@ -2,7 +2,7 @@ from PyQt6.QtCore import QEvent, QObject, Qt
 from PyQt6.QtGui import QKeyEvent, QKeySequence, QMouseEvent
 from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from interview_assistant.utils.hotkeys import HotkeyChord, recording_hotkey
+from interview_assistant.utils.hotkeys import HotkeyChord, recording_hotkey, windows_key_name
 
 
 _MOUSE = {
@@ -14,6 +14,12 @@ _MOUSE = {
 }
 _MOUSE_LABELS = dict(zip(_MOUSE.values(), ("Left click", "Right click", "Middle click",
                                           "Mouse 4 (Back)", "Mouse 5 (Forward)"), strict=True))
+_MODIFIERS = {
+    Qt.KeyboardModifier.ControlModifier: "ctrl",
+    Qt.KeyboardModifier.ShiftModifier: "shift",
+    Qt.KeyboardModifier.AltModifier: "alt",
+    Qt.KeyboardModifier.MetaModifier: "win",
+}
 _KEYS: dict[int, str] = {
     Qt.Key.Key_Control: "ctrl", Qt.Key.Key_Shift: "shift", Qt.Key.Key_Alt: "alt",
     Qt.Key.Key_AltGr: "alt", Qt.Key.Key_Meta: "win", Qt.Key.Key_Super_L: "win",
@@ -25,10 +31,8 @@ _KEYS: dict[int, str] = {
 
 def _key_name(event: QKeyEvent) -> str:
     vk = event.nativeVirtualKey()
-    if 0x30 <= vk <= 0x39 or 0x41 <= vk <= 0x5A:
-        return chr(vk).lower()
-    if 0x60 <= vk <= 0x6F or 0xBA <= vk <= 0xE2:
-        return f"vk_{vk:02x}"
+    if name := windows_key_name(vk):
+        return name
     name = _KEYS.get(event.key()) or QKeySequence(event.key()).toString()
     try:
         return HotkeyChord.parse(name).to_portable_text()
@@ -68,7 +72,10 @@ class HotkeyRecorder(QDialog):
             recording_hotkey.clear()
 
     def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
+        # Let Qt route native window events to the target widget first (notably Cancel).
         if event is None or self._finishing or not self.isVisible():
+            return False
+        if not isinstance(watched, QWidget) or watched.window() is not self:
             return False
         kind = event.type()
         physical: tuple[str, int, int] | tuple[str, str]
@@ -100,6 +107,9 @@ class HotkeyRecorder(QDialog):
         if pressed:
             self._held.add(physical)
             if not self._releasing:
+                self._keys.update(
+                    name for flag, name in _MODIFIERS.items() if event.modifiers() & flag
+                )
                 self._keys.add(key)
                 self.binding = HotkeyChord(frozenset(self._keys)).to_portable_text()
                 self.preview.setText(self.binding)

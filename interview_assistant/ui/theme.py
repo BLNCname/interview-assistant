@@ -39,7 +39,7 @@ def status_color(status: str) -> str:
 def graphite_stylesheet() -> str:
     """Return the shared application stylesheet for native Qt widgets."""
     return f"""
-    QMainWindow, QWidget#settingsRoot {{
+    QMainWindow, QDialog, QToolTip, QWidget#settingsRoot {{
         color: {GRAPHITE.text_primary};
         background-color: {GRAPHITE.surface_deep};
     }}
@@ -146,6 +146,16 @@ def graphite_stylesheet() -> str:
     }}
     QPushButton#secondaryButton:hover {{
         background: #303532;
+    }}
+    QPushButton#updateButton {{
+        color: {GRAPHITE.accent};
+        background: rgba(80, 222, 115, 18);
+        border: 1px solid rgba(80, 222, 115, 64);
+        font-weight: 600;
+    }}
+    QPushButton#updateButton:hover, QPushButton#updateButton:focus {{
+        background: rgba(80, 222, 115, 36);
+        border-color: {GRAPHITE.accent};
     }}
     QPushButton#startButton[readyToStart="true"] {{
         background: {GRAPHITE.accent};
