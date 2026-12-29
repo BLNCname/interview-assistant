@@ -18,6 +18,7 @@
 AppId={{9CE7901A-56E8-49CB-A8ED-8D5CF4F97C7D}
 AppName=Interview Assistant
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
 DefaultDirName={localappdata}\Programs\InterviewAssistant
 DefaultGroupName=Interview Assistant
 PrivilegesRequired=lowest

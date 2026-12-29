@@ -9,7 +9,12 @@ from interview_assistant.ui import updates
 
 
 @pytest.mark.parametrize("release,expected", [
+    ({"tag_name": "v0.1.9"}, "0.1.9"),
     ({"tag_name": "v0.1.10"}, "0.1.10"),
+    ({"tag_name": "v0.2"}, "0.2"),
+    ({"tag_name": "0.2.0"}, "0.2.0"),
+    ({"tag_name": "v0.1"}, None),
+    ({"tag_name": "v0.1.8"}, None),
     ({"tag_name": "1.0.0"}, "1.0.0"),
     ({"tag_name": "v0.1.7"}, None),
     ({"tag_name": "0.1.6"}, None),
@@ -20,7 +25,7 @@ from interview_assistant.ui import updates
     (None, None),
 ])
 def test_stable_release_comparison(monkeypatch, release, expected):
-    monkeypatch.setattr(updates, "__version__", "0.1.7")
+    monkeypatch.setattr(updates, "__version__", "0.1.8")
     assert updates.newer_release(release) == expected
 
 

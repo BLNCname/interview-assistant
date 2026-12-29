@@ -21,10 +21,11 @@ def newer_release(data: object) -> str | None:
     if not isinstance(data, dict) or data.get("draft") or data.get("prerelease"):
         return None
     tag = data.get("tag_name")
-    if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]{1,6}(\.[0-9]{1,6}){2}", tag):
+    if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]{1,6}(\.[0-9]{1,6}){1,2}", tag):
         return None
     version = tag.removeprefix("v")
-    if tuple(map(int, version.split("."))) > tuple(map(int, __version__.split("."))):
+    normalized = version + ".0" if version.count(".") == 1 else version
+    if tuple(map(int, normalized.split("."))) > tuple(map(int, __version__.split("."))):
         return version
     return None
 
